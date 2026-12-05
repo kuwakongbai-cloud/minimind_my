@@ -1,5 +1,5 @@
 import math
-from typing import Any, Optional
+from typing import Any, Optional,Tuple
 
 from torch.cuda import device
 from transformers import PretrainedConfig
@@ -82,6 +82,7 @@ class MokioMindConfig(PretrainedConfig):
 
 import torch
 import torch.nn as nn
+from torch.nn import functional as F
 
 #继承nn.module类
 class RMSNorm(nn.Module):
@@ -202,3 +203,65 @@ class Attention(nn.modules):
         self.resid_dropout = nn.Dropout(args.dropout)
         self.dropout = args.dropout
         self.flash=hasattr(torch.nn.functional,'scaled_dot_product_attention') and args.flash_attention
+
+
+        def forward(self,
+                    x:torch.Tensor,
+                    position_embdding:Tuple[torch.Tensor,torch.Tensor],
+                    past_key_value:Optional[Tuple[torch.Tensor,torch.Tensor]]=None,
+                    use_cache=False,
+                    attention_mask:Optional[torch.Tensor]=None,
+                    )->torch.Tensor:
+            # 投影，计算qkv
+            bsz,seq_len,=x.shape
+            xq,xk,xv=self.q_proj(x),self.k_proj,self.v_proj
+            # 把输入拆分成多个头，用view
+            q = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
+            k = xk.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
+            v = xv.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
+            # q和k，使用rope
+            cos,sin=position_embdding
+            xq,xk=apply_rotary_pos_emb(xq,xk,cos[:seq_len],sin[:seq_len])
+            if past_key_value is not None:
+                xk = torch.cat([past_key_value[0], xk], dim=1)
+                xv = torch.cat([past_key_value[0], xk], dim=1)
+            past_kv = (xk,xv) if use_cache else None
+
+            xq,xk,xv = (
+                xq.transpose(1,2),
+                repeat_kv(xk,self.n_rep).transpose(1,2),
+                repeat_kv(xv,self.n_rep).transpose(1,2)
+            )
+            # 对于qv使用repeat
+            # 进行attention计算，q@k^T/sqrt(d)
+            if self.falsh and seq_len>1 and (attention_mask is None or torch.all(attention_mask==1)):
+                attn_mask=(
+                    None
+                    if attention_mask is None
+                    else attention_mask.view(bsz,1,1,-1).expand(bsz,self.n_local_heads,seq_len,-1).bool()
+                )
+                output=F.scaled_dot_product_attention(xq,xk,xv,
+                                                      atten_mask=attn_mask,
+                                                      dropout_p=self.dropout
+                                                      if self.training
+                                                      else 0.0,is_causal=True)
+            else:
+                scores=(xq@xk.transpose(-2,-1))/math.sqrt(self.head_dim)
+                scores=scores+torch.triu(torch.full((seq_len,seq_len),
+                                                    float('-inf'),
+                                                    device=scores.device),
+                                                    diagonal=1
+                                         ).unsqueeze(0).unsqueeze(0)
+            # 最后拼接头，输出投影，返回
+                if attention_mask is not None:
+                    extend_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+                    extend_attention_mask = (1.0 - extend_attention_mask) * -1e9
+                    scores = scores + extend_attention_mask
+
+            scores = F.softmax(scores.float(),dim=-1).type_as(xq)
+            scores = self.atten_dropout(scores)
+            output = scores@xv
+
+            output = output.transpose(1,2).reshape(bsz,seq_len,-1)
+            output = self.resid_droptout(self.o_proj(output))
+            return output,past_kv
