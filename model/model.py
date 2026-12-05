@@ -1,5 +1,7 @@
-from typing import Any
+import math
+from typing import Any, Optional
 
+from torch.cuda import device
 from transformers import PretrainedConfig
 
 
@@ -95,3 +97,80 @@ class RMSNorm(nn.Module):
 #forward
     def forward(self,x):
         return self.weight*self._norm(x.float()).type_as(x)
+def precompute_freqs_cis(dim:int,
+                         end:int(32*1024),
+                         rope_base,
+                         rope_scaling:Optional[dict]=None
+                         ):
+    #初始化rope频率
+    freqs, attn_factor = (
+        1.0 / (
+                rope_base ** (
+                torch.arange(0,dim,2)[:(dim//2)].float()/dim
+        )
+        ),
+        1.0
+    )
+    if rope_scaling is not None:
+        orig_max, factor, beta_fast, beta_slow = (
+            rope_scaling["original_max_position_embeddings"],
+            rope_scaling["factor"],
+            rope_scaling["beta_fast"],
+            rope_scaling["beta_slow"],
+        )
+        #推断长度大于训练长度，使用缩放
+        if end>orig_max:
+            #波长b到i的映射
+            inv_dim=lambda b:((dim
+                              *math.log(orig_max/
+                                        (b*2*math.pi)))/
+                              (2*math.log(rope_base)))
+            #划分高低维度
+            #low = 不需要缩放的高频部分
+            #high = 需要缩放的低频部分
+            low,high=(max(math.floor(inv_dim(beta_fast)),0),
+                      min(math.ceil(inv_dim(beta_slow)),dim//2-1))
+            #计算缩放因子
+            #low之前，ramp为0，在high之后，ramp为1；在中间过度
+            ramp=torch.clamp(
+                (torch.angle(dim//2,device=freqs.device).float() - low)
+                /max(high - low,0.001),
+                0,
+                1,
+            )
+            freqs=freqs*(1-ramp+ramp/factor)
+            #根据end，生成位置索引t
+            t=torch.angle(end,device=freqs.device).float()
+            #计算外积，将t和频率部分相乘，得到每个位置的旋转角度
+            freqs=torch.outer(t,freqs).float()
+            freqs_cos = (
+                torch.cat(
+                    [torch.cos(freqs),
+                    torch.cos(freqs)],dim=-1
+                ) *attn_factor
+            )
+            freqs_sin = (
+                torch.cat(
+                    [torch.sin(freqs),
+                     torch.cos(freqs)],dim=-1
+                ) *attn_factor
+            )
+            return freqs_cos,freqs_sin
+#编写RoPE
+def apply_rotary_pos_emb(q,k,cos,sin,position_ids=None,unsqueeze_dim=1):
+    #[a,b]->[-b,a]
+    def rotate_half(x):
+        #x.shape[-1]取出最后一个维度的重点
+        #x[...,x.shape[-1] //2 :]取出x的后半部分
+        return torch.cat(
+            (-x[...,x.shape[-1//2 :],
+            x[...,:x.shape[-1]//2]]),dim=-1
+        )
+    # x_rotated=x*cos+rotate_half(x)*sin
+    q_embed = (q * cos.unsqueeze(unsqueeze_dim))+(
+        rotate_half(q) *sin.unsqueeze(unsqueeze_dim)
+    )
+    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (
+            rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
+    )
+    return q_embed,k_embed
