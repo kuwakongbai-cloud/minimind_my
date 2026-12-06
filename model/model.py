@@ -1,11 +1,12 @@
 import math
-from typing import Any, Optional,Tuple
+from typing import Any, Optional, Tuple, Union
 
 from docutils.nodes import attention
 from mpmath import residual
 from torch.cuda import device
-from transformers import PretrainedConfig
+from transformers import PretrainedConfig, PreTrainedModel, PreTrainedConfig
 from transformers.activations import ACT2FN
+from transformers.modeling_outputs import CausalLMOutput, CausalLMOutputWithPast
 
 
 class MokioMindConfig(PretrainedConfig):
@@ -390,3 +391,47 @@ class MikioMindModel(nn.Module):
             presents.append(present)
         hidden_states=self.norm(hidden_states)
         return hidden_states,presents
+
+class MikioMindForCausalLM(PreTrainedModel,GeneratorExit):
+    config_class = MokioMindConfig
+    def __init__(self, config: MokioMindConfig,):
+        self.config=config
+        super().__init__(config)
+        self.model=MikioMindModel(config)
+        self.lm_head = nn.Linear(
+            self.config.hidden_size,
+            self.config.vocab_size,
+            bias=False
+        )
+        #权重共享
+        #输出层和嵌入层权重共享
+        self.model.embed_tokens.weight=self.lm_head.weight
+        self.OUT = CausalLMOutputWithPast()
+
+    def foward(self,
+               input_ids: Optional[torch.Tensor] = None,
+               attention_mask: Optional[torch.Tensor] = None,
+               past_key_values: Optional[Tuple[Tuple[torch.Tensor]]] = None,
+               use_cache: bool = False,
+               Logits_to_keep:Union[int,torch.Tensor]=0,
+               **args
+               ):
+        hidden_states,past_key_values=self.model(
+            input_ids =input_ids,
+            attention_mask = attention_mask,
+            past_key_values = past_key_values,
+            use_cache = use_cache,
+            **args,
+        )
+        #Logits_to_keep是整数，就保留最后n个位置
+        #生成的时候只需要最后的logits来预测下一个token
+        slice_indices = (slice(-Logits_to_keep,None)
+                         if isinstance(Logits_to_keep,int)
+                         else Logits_to_keep
+                         )
+        logits = self.lm_head(hidden_states[:,slice_indices,:])
+        self.OUT.__setitem__("last_hidden_state",hidden_states)
+        self.OUT.__setitem__("logits",logits)
+        self.OUT.__setitem__("past_key_values",past_key_values)
+        return self.OUT
+
