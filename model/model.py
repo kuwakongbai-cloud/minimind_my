@@ -407,7 +407,6 @@ class MikioMindForCausalLM(PreTrainedModel,GenerationMixin):
         #权重共享
         #输出层和嵌入层权重共享
         self.model.embed_tokens.weight=self.lm_head.weight
-        self.OUT = CausalLMOutputWithPast()
 
     def forward(self,
                input_ids: Optional[torch.Tensor] = None,
@@ -431,8 +430,10 @@ class MikioMindForCausalLM(PreTrainedModel,GenerationMixin):
                          else Logits_to_keep
                          )
         logits = self.lm_head(hidden_states[:,slice_indices,:])
-        self.OUT.__setitem__("last_hidden_state",hidden_states)
-        self.OUT.__setitem__("logits",logits)
-        self.OUT.__setitem__("past_key_values",past_key_values)
-        return self.OUT
+
+        return CausalLMOutputWithPast(
+            logits=logits,
+            past_key_values=past_key_values,
+            hidden_states=hidden_states,
+        )
 
