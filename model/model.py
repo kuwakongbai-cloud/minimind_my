@@ -4,7 +4,7 @@ from typing import Any, Optional, Tuple, Union
 from docutils.nodes import attention
 from mpmath import residual
 from torch.cuda import device
-from transformers import PretrainedConfig, PreTrainedModel, PreTrainedConfig
+from transformers import PretrainedConfig, PreTrainedModel, PreTrainedConfig,GenerationMixin
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import CausalLMOutput, CausalLMOutputWithPast
 
@@ -137,14 +137,14 @@ def precompute_freqs_cis(dim:int,
             #计算缩放因子
             #low之前，ramp为0，在high之后，ramp为1；在中间过度
             ramp=torch.clamp(
-                (torch.angle(dim//2,device=freqs.device).float() - low)
+                (torch.arange(dim//2,device=freqs.device).float() - low)
                 /max(high - low,0.001),
                 0,
                 1,
             )
             freqs=freqs*(1-ramp+ramp/factor)
             #根据end，生成位置索引t
-    t=torch.angle(end,device=freqs.device).float()
+    t=torch.arange(end,device=freqs.device).float()
             #计算外积，将t和频率部分相乘，得到每个位置的旋转角度
     freqs=torch.outer(t,freqs).float()
     freqs_cos = (
@@ -156,7 +156,7 @@ def precompute_freqs_cis(dim:int,
     freqs_sin = (
                 torch.cat(
                     [torch.sin(freqs),
-                     torch.cos(freqs)],dim=-1
+                     torch.sin(freqs)],dim=-1
                 ) *attn_factor
             )
     return freqs_cos,freqs_sin
@@ -166,10 +166,10 @@ def apply_rotary_pos_emb(q,k,cos,sin,position_ids=None,unsqueeze_dim=1):
     def rotate_half(x):
         #x.shape[-1]取出最后一个维度的重点
         #x[...,x.shape[-1] //2 :]取出x的后半部分
-        return torch.cat(
-            (-x[...,x.shape[-1//2 :],
-            x[...,:x.shape[-1]//2]]),dim=-1
-        )
+        return torch.cat((
+            -x[..., x.shape[-1] // 2:],
+            x[..., :x.shape[-1] // 2]),
+            dim=-1)
     # x_rotated=x*cos+rotate_half(x)*sin
     q_embed = (q * cos.unsqueeze(unsqueeze_dim))+(
         rotate_half(q) *sin.unsqueeze(unsqueeze_dim)
@@ -185,9 +185,9 @@ def repeat_kv(x:torch.Tensor,n_rep:int)->torch.Tensor:
      head_dim)=x.shape
     if n_rep == 1:
         return x
-    return (x[:,:,None,:]
-            .expand(bs,slen,num_key_value_heads,n_rep,head_dim)
-            .reshape(bs,slen,num_key_value_heads,head_dim))
+    return (x[:, :, :, None, :]
+            .expand(bs, slen, num_key_value_heads, n_rep, head_dim)
+            .reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
 class Attention(nn.Module):
     def __init__(self, args: MokioMindConfig):
         super().__init__()
@@ -330,6 +330,7 @@ class MokioMindBlok(nn.Module):
                                                          )
         hidden_states =residual + hidden_states
         hidden_states = hidden_states +self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states, present_key_value
 class MikioMindModel(nn.Module):
     def __init__(self,config:MokioMindConfig):
         super().__init__()
@@ -378,13 +379,13 @@ class MikioMindModel(nn.Module):
             self.freqs_sin[start_pos:start_pos+seq_len],
         )
         presents =[]
-        for layers_idx,(layer,past_key_values) in enumerate(
-            zip(self.layers,past_key_values)
+        for layer_idx, (layer, past_key_value) in enumerate(
+                zip(self.layers, past_key_values)
         ):
-            hidden_states,present=layer(
+            hidden_states, present = layer(
                 hidden_states,
                 position_embeddings,
-                past_key_values=past_key_values,
+                past_key_value=past_key_value,
                 use_cache=use_cache,
                 attention_mask=attention_mask
             )
@@ -392,7 +393,7 @@ class MikioMindModel(nn.Module):
         hidden_states=self.norm(hidden_states)
         return hidden_states,presents
 
-class MikioMindForCausalLM(PreTrainedModel,GeneratorExit):
+class MikioMindForCausalLM(PreTrainedModel,GenerationMixin):
     config_class = MokioMindConfig
     def __init__(self, config: MokioMindConfig,):
         self.config=config
@@ -408,7 +409,7 @@ class MikioMindForCausalLM(PreTrainedModel,GeneratorExit):
         self.model.embed_tokens.weight=self.lm_head.weight
         self.OUT = CausalLMOutputWithPast()
 
-    def foward(self,
+    def forward(self,
                input_ids: Optional[torch.Tensor] = None,
                attention_mask: Optional[torch.Tensor] = None,
                past_key_values: Optional[Tuple[Tuple[torch.Tensor]]] = None,
