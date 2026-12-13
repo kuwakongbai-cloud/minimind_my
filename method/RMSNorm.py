@@ -3,8 +3,6 @@ from typing import Any
 
 import torch
 import inspect
-
-from sympy import true
 from torch import nn
 from transformers.integrations.mistral import tokenizer
 

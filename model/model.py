@@ -1,10 +1,7 @@
 import math
 from typing import Any, Optional, Tuple, Union
 
-from docutils.nodes import attention
-from mpmath import residual
-from torch.cuda import device
-from transformers import PretrainedConfig, PreTrainedModel, PreTrainedConfig,GenerationMixin
+from transformers import PretrainedConfig, PreTrainedModel, GenerationMixin
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import CausalLMOutput, CausalLMOutputWithPast
 
